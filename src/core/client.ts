@@ -188,6 +188,41 @@ class SpanImpl implements Span {
   }
 }
 
+/**
+ * Browsers cap the bodies of all keepalive requests in flight at 64 KB; the
+ * margin leaves room for anything else the page sends with keepalive.
+ */
+const KEEPALIVE_BUDGET_BYTES = 60_000;
+
+function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/**
+ * Splits `events` into consecutive chunks whose serialized batch fits in
+ * `maxBytes`, given the size of the batch envelope without events. Each
+ * event is measured once. A single event larger than the limit still gets a
+ * chunk of its own.
+ */
+function chunkBySize(events: WireEvent[], envelopeBytes: number, maxBytes: number): WireEvent[][] {
+  const chunks: WireEvent[][] = [];
+  let current: WireEvent[] = [];
+  let currentBytes = envelopeBytes;
+  for (const event of events) {
+    // +1 for the comma that separates it from the previous event.
+    const eventBytes = byteLength(JSON.stringify(event)) + 1;
+    if (current.length > 0 && currentBytes + eventBytes > maxBytes) {
+      chunks.push(current);
+      current = [];
+      currentBytes = envelopeBytes;
+    }
+    current.push(event);
+    currentBytes += eventBytes;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
 /** Concrete factory implementing `TelemetryClient`. */
 export function createTelemetryClient(config: TelemetryClientConfig): TelemetryClient {
   if (!config.serviceName) {
@@ -204,8 +239,12 @@ export function createTelemetryClient(config: TelemetryClientConfig): TelemetryC
     );
   }
 
-  async function sendBatch(events: WireEvent[], options: FlushOptions = {}): Promise<void> {
-    if (events.length === 0) return;
+  const authHeader: Record<string, string> =
+    config.authScheme === "bearer"
+      ? { authorization: `Bearer ${config.apiKey}` }
+      : { "x-api-key": config.apiKey };
+
+  function serialize(events: WireEvent[]): string {
     const body: WireEventBatch = {
       source: detectSource(),
       environment: config.environment,
@@ -213,10 +252,10 @@ export function createTelemetryClient(config: TelemetryClientConfig): TelemetryC
       timestamp: Date.now(),
       events,
     };
-    const authHeader: Record<string, string> =
-      config.authScheme === "bearer"
-        ? { authorization: `Bearer ${config.apiKey}` }
-        : { "x-api-key": config.apiKey };
+    return JSON.stringify(body);
+  }
+
+  async function post(body: string, count: number, keepalive: boolean): Promise<void> {
     try {
       const response = await fetchImpl(config.endpoint, {
         method: "POST",
@@ -224,20 +263,54 @@ export function createTelemetryClient(config: TelemetryClientConfig): TelemetryC
           "content-type": "application/json",
           ...authHeader,
         },
-        body: JSON.stringify(body),
-        keepalive: options.keepalive === true,
+        body,
+        keepalive,
       });
       if (config.debug && response && !response.ok) {
         console.warn(
-          `@agustinduelli/telemetry-client: the telemetry service rejected a batch of ${events.length} events with HTTP ${response.status}`,
+          `@agustinduelli/telemetry-client: the telemetry service rejected a batch of ${count} events with HTTP ${response.status}`,
         );
       }
-    } catch {
+    } catch (error) {
       // Telemetry delivery must never throw into the caller's control flow
       // (an observability outage must not degrade the product) — same
       // principle already fixed for the server-side pipeline in
       // `pipeline-telemetria.md` ("Resiliencia del pipeline").
+      if (config.debug) {
+        console.warn(
+          `@agustinduelli/telemetry-client: failed to send a batch of ${count} events${keepalive ? " (keepalive)" : ""}`,
+          error,
+        );
+      }
     }
+  }
+
+  async function sendBatch(events: WireEvent[], options: FlushOptions = {}): Promise<void> {
+    if (events.length === 0) return;
+    if (options.keepalive !== true) {
+      await post(serialize(events), events.length, false);
+      return;
+    }
+    // Browsers reject keepalive requests once the bodies in flight add up to
+    // 64 KB, and a rejected request would lose the whole drained queue. The
+    // batch is split into requests that fit a shared budget, metrics first
+    // (the Web Vitals this flush exists for); whatever does not fit goes as a
+    // plain request, which may not survive the page but loses nothing else.
+    const ordered = [
+      ...events.filter((event) => event.type === "metric"),
+      ...events.filter((event) => event.type !== "metric"),
+    ];
+    let budget = KEEPALIVE_BUDGET_BYTES;
+    const sends: Promise<void>[] = [];
+    const envelopeBytes = byteLength(serialize([]));
+    for (const chunk of chunkBySize(ordered, envelopeBytes, KEEPALIVE_BUDGET_BYTES)) {
+      const body = serialize(chunk);
+      const size = byteLength(body);
+      const keepalive = size <= budget;
+      if (keepalive) budget -= size;
+      sends.push(post(body, chunk.length, keepalive));
+    }
+    await Promise.all(sends);
   }
 
   const queue = new BatchQueue<WireEvent>(sendBatch, config.batch);

@@ -325,3 +325,62 @@ describe("delivery options", () => {
     warn.mockRestore();
   });
 });
+
+describe("keepalive flush within the browser's 64 KB budget", () => {
+  function clientWith(fetchImpl: typeof fetch, debug = false) {
+    return createTelemetryClient({
+      endpoint: "https://telemetry.example.com/v1/traces",
+      apiKey: "k",
+      serviceName: "featurely-web",
+      environment: "production",
+      batch: { maxSize: 1000, flushIntervalMs: 60_000 },
+      fetchImpl,
+      debug,
+    });
+  }
+
+  it("splits a large batch, sends metrics first and keeps every request under the budget", async () => {
+    const { fetchImpl, calls } = makeMockFetch();
+    const client = clientWith(fetchImpl);
+    const padding = "x".repeat(2_000);
+    for (let i = 0; i < 60; i++) {
+      const span = client.startSpan(`span.${i}`);
+      span.setAttribute("padding", padding);
+      span.end();
+    }
+    client.recordMetric("web_vitals.cls", 0.05);
+    await client.flush({ keepalive: true });
+
+    expect(calls.length).toBeGreaterThan(1);
+    const sizes = calls.map((c) => new TextEncoder().encode(c.init.body as string).length);
+    const keepaliveBytes = calls
+      .filter((c) => c.init.keepalive === true)
+      .reduce((sum, c) => sum + new TextEncoder().encode(c.init.body as string).length, 0);
+    expect(keepaliveBytes).toBeLessThanOrEqual(60_000);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(60_000);
+    // The Web Vital goes in the first request, with keepalive.
+    const first = JSON.parse(calls[0]!.init.body as string) as WireEventBatch;
+    expect(first.events[0]!.name).toBe("web_vitals.cls");
+    expect(calls[0]!.init.keepalive).toBe(true);
+    // Nothing is dropped: overflow goes as plain requests.
+    const total = calls.reduce(
+      (n, c) => n + (JSON.parse(c.init.body as string) as WireEventBatch).events.length,
+      0,
+    );
+    expect(total).toBe(61);
+    expect(calls.some((c) => c.init.keepalive === false)).toBe(true);
+  });
+
+  it("warns on a network or keepalive failure in debug mode", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const failing = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    }) as unknown as typeof fetch;
+    const client = clientWith(failing, true);
+    client.recordMetric("m", 1);
+    await client.flush({ keepalive: true });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]![0]).toMatch(/failed to send a batch of 1 events \(keepalive\)/);
+    warn.mockRestore();
+  });
+});

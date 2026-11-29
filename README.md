@@ -103,8 +103,14 @@ Reports LCP, INP and CLS with the [`web-vitals`](https://github.com/GoogleChrome
 library as `metric` events named `web_vitals.lcp`, `web_vitals.inp` and
 `web_vitals.cls`. Each carries `route`, `rating`, `navigation_type`, `metric_id`
 and any `attributes` passed in the options (for example a `test_session` id).
-INP and CLS are final when the page is hidden, so the hook flushes the queued
-batch at that moment with `fetch(..., { keepalive: true })`. Outside React, the
+The route is read once, when the capture starts: web-vitals measures the
+initial page load only, and CLS and INP are reported later, possibly after
+client-side navigations. INP and CLS are final when the page is hidden, so the
+hook flushes the queued batch at that moment with `fetch(..., { keepalive: true })`,
+once per hide, split into requests that fit the browser's 64 KB keepalive budget
+(metrics first; anything that doesn't fit is sent as a plain request). The
+web-vitals observers are registered once per client; the flush listeners are
+reference-counted, so React StrictMode's remount keeps them. Outside React, the
 same capture is `startWebVitals(client, options)` from
 `@agustinduelli/telemetry-client/web-vitals`; it is browser-only and kept out of
 the core entry point, which Convex also imports.
@@ -123,7 +129,8 @@ GROUP BY name;
 
 Delivery failures never reach the caller. Pass `debug: true` to
 `createTelemetryClient` to get a `console.warn` when the service rejects a
-batch (non-2xx), for example a wrong API key or auth scheme.
+batch (non-2xx, for example a wrong API key or auth scheme) or when a request
+fails (network error, rejected keepalive request).
 
 ### Convex
 

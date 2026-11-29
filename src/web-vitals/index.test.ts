@@ -91,17 +91,70 @@ describe("startWebVitals", () => {
     expect(batchOf(calls[0]!.init).events[0]!.name).toBe("web_vitals.cls");
   });
 
-  it("registers once per client and stops flushing after cleanup", () => {
-    const { client, callbacks, listeners, runtime } = setup();
+  it("survives React StrictMode: observers once, flush listeners back after remount", async () => {
+    const { client, calls, callbacks, listeners, document, runtime } = setup();
     const onLCP = vi.spyOn(runtime, "onLCP");
-    const stop = startWebVitals(client, {}, runtime);
-    startWebVitals(client, {}, runtime);
-    expect(onLCP).toHaveBeenCalledTimes(1);
-    expect(callbacks.LCP).toBeDefined();
 
-    stop();
+    // StrictMode: mount, cleanup, mount again.
+    const stopFirst = startWebVitals(client, {}, runtime);
+    stopFirst();
+    startWebVitals(client, {}, runtime);
+
+    expect(onLCP).toHaveBeenCalledTimes(1);
+    expect(listeners.visibilitychange).toBeDefined();
+    callbacks.CLS!(metric("CLS", 0.1, "good"));
+    document.visibilityState = "hidden";
+    listeners.visibilitychange!();
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]!.init.keepalive).toBe(true);
+  });
+
+  it("keeps the flush listeners until the last start is cleaned up", () => {
+    const { client, listeners, runtime } = setup();
+    const stopA = startWebVitals(client, {}, runtime);
+    const stopB = startWebVitals(client, {}, runtime);
+    stopA();
+    stopA(); // a repeated cleanup is ignored
+    expect(listeners.visibilitychange).toBeDefined();
+    stopB();
     expect(listeners.visibilitychange).toBeUndefined();
     expect(listeners.pagehide).toBeUndefined();
+  });
+
+  it("reports the landing route, not the route at report time", async () => {
+    const { client, calls, callbacks, runtime } = setup();
+    startWebVitals(client, {}, runtime);
+    // Client-side navigation before CLS is reported on hide.
+    (runtime.location as { pathname: string }).pathname = "/s/cafe/feedback";
+    callbacks.CLS!(metric("CLS", 0.3, "poor"));
+    await client.flush();
+    expect(batchOf(calls[0]!.init).events[0]!.attributes?.route).toBe("/s/cafe");
+  });
+
+  it("flushes once per hide even when both visibilitychange and pagehide fire", async () => {
+    const { client, calls, callbacks, listeners, document, runtime } = setup();
+    startWebVitals(client, {}, runtime);
+    callbacks.LCP!(metric("LCP", 1500, "good"));
+    document.visibilityState = "hidden";
+    listeners.visibilitychange!();
+    client.recordMetric("other", 1); // queued between the two events
+    listeners.pagehide!();
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+    // Visible again re-arms it.
+    document.visibilityState = "visible";
+    listeners.visibilitychange!();
+    document.visibilityState = "hidden";
+    listeners.visibilitychange!();
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+  });
+
+  it("keeps its state on the client, so separately bundled copies share it", () => {
+    const { client, runtime } = setup();
+    startWebVitals(client, {}, runtime);
+    const key = Symbol.for("@agustinduelli/telemetry-client/web-vitals");
+    expect((client as unknown as Record<symbol, unknown>)[key]).toMatchObject({ starts: 1 });
+    expect(Object.keys(client)).not.toContain(key.toString());
   });
 
   it("is a no-op outside a browser", () => {
