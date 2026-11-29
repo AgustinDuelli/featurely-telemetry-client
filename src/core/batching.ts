@@ -19,7 +19,16 @@ export const DEFAULT_BATCH_OPTIONS: BatchOptions = {
   flushIntervalMs: 5000,
 };
 
-export type FlushHandler<T> = (items: T[]) => void | Promise<void>;
+/** Per-flush delivery hints, passed through to the flush handler. */
+export interface FlushOptions {
+  /**
+   * Send with `fetch(..., { keepalive: true })` so the request survives the
+   * page being hidden or unloaded (browsers cap keepalive bodies at 64 KB).
+   */
+  keepalive?: boolean;
+}
+
+export type FlushHandler<T> = (items: T[], options: FlushOptions) => void | Promise<void>;
 
 /**
  * A minimal, dependency-free batching queue.
@@ -68,11 +77,11 @@ export class BatchQueue<T> {
   }
 
   /** Drains the current queue and hands it to the flush handler. Safe to call when empty (no-op). */
-  async flush(): Promise<void> {
+  async flush(options: FlushOptions = {}): Promise<void> {
     if (this.queue.length === 0) return;
     const batch = this.queue;
     this.queue = [];
-    const result = Promise.resolve(this.onFlush(batch));
+    const result = Promise.resolve(this.onFlush(batch, options));
     this.pending.push(result);
     try {
       await result;

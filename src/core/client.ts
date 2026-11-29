@@ -1,4 +1,4 @@
-import { BatchQueue, type BatchOptions } from "./batching.js";
+import { BatchQueue, type BatchOptions, type FlushOptions } from "./batching.js";
 import { generateSpanId, generateTraceId } from "./trace-id.js";
 
 /** Configuration for `createTelemetryClient`. See `modelo-datos.md` Parte 3. */
@@ -32,6 +32,13 @@ export interface TelemetryClientConfig {
    * Exposed mainly for testing (mock fetch, no real network calls).
    */
   fetchImpl?: typeof fetch;
+  /**
+   * Logs a warning with `console.warn` when the service answers a batch
+   * with a non-2xx status (a wrong API key or auth scheme, an invalid
+   * event). Off by default: delivery failures never reach the caller, so
+   * without this a misconfiguration is invisible on both sides.
+   */
+  debug?: boolean;
 }
 
 export type SpanStatus = "OK" | "ERROR";
@@ -58,7 +65,16 @@ export interface TelemetryClient {
     options?: { parentSpanId?: string; traceId?: string; spanId?: string; startedAt?: number },
   ): Span;
   withSpan<T>(name: string, fn: (span: Span) => T): T;
-  recordMetric(name: string, value: number, attributes?: Record<string, string | number>): void;
+  /**
+   * `traceId`, when given, links the measurement to an existing trace
+   * (e.g. a Web Vital to the page-load trace of the same page).
+   */
+  recordMetric(
+    name: string,
+    value: number,
+    attributes?: Record<string, string | number>,
+    traceId?: string,
+  ): void;
   /**
    * `tenantId` is required for `type === "business_event"` (maps directly to
    * the `tenant_id` column of `analytics_events`, a top-level field, not
@@ -76,7 +92,11 @@ export interface TelemetryClient {
     tenantId?: string,
     traceId?: string,
   ): Promise<void>;
-  flush(): Promise<void>;
+  /**
+   * Sends everything queued now. Pass `{ keepalive: true }` when the page
+   * is being hidden or unloaded, so the request is not cancelled with it.
+   */
+  flush(options?: FlushOptions): Promise<void>;
 }
 
 /** Wire-format event, matching the unified event schema from `pipeline-telemetria.md`. */
@@ -168,6 +188,41 @@ class SpanImpl implements Span {
   }
 }
 
+/**
+ * Browsers cap the bodies of all keepalive requests in flight at 64 KB; the
+ * margin leaves room for anything else the page sends with keepalive.
+ */
+const KEEPALIVE_BUDGET_BYTES = 60_000;
+
+function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/**
+ * Splits `events` into consecutive chunks whose serialized batch fits in
+ * `maxBytes`, given the size of the batch envelope without events. Each
+ * event is measured once. A single event larger than the limit still gets a
+ * chunk of its own.
+ */
+function chunkBySize(events: WireEvent[], envelopeBytes: number, maxBytes: number): WireEvent[][] {
+  const chunks: WireEvent[][] = [];
+  let current: WireEvent[] = [];
+  let currentBytes = envelopeBytes;
+  for (const event of events) {
+    // +1 for the comma that separates it from the previous event.
+    const eventBytes = byteLength(JSON.stringify(event)) + 1;
+    if (current.length > 0 && currentBytes + eventBytes > maxBytes) {
+      chunks.push(current);
+      current = [];
+      currentBytes = envelopeBytes;
+    }
+    current.push(event);
+    currentBytes += eventBytes;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
 /** Concrete factory implementing `TelemetryClient`. */
 export function createTelemetryClient(config: TelemetryClientConfig): TelemetryClient {
   if (!config.serviceName) {
@@ -184,8 +239,12 @@ export function createTelemetryClient(config: TelemetryClientConfig): TelemetryC
     );
   }
 
-  async function sendBatch(events: WireEvent[]): Promise<void> {
-    if (events.length === 0) return;
+  const authHeader: Record<string, string> =
+    config.authScheme === "bearer"
+      ? { authorization: `Bearer ${config.apiKey}` }
+      : { "x-api-key": config.apiKey };
+
+  function serialize(events: WireEvent[]): string {
     const body: WireEventBatch = {
       source: detectSource(),
       environment: config.environment,
@@ -193,25 +252,65 @@ export function createTelemetryClient(config: TelemetryClientConfig): TelemetryC
       timestamp: Date.now(),
       events,
     };
-    const authHeader: Record<string, string> =
-      config.authScheme === "bearer"
-        ? { authorization: `Bearer ${config.apiKey}` }
-        : { "x-api-key": config.apiKey };
+    return JSON.stringify(body);
+  }
+
+  async function post(body: string, count: number, keepalive: boolean): Promise<void> {
     try {
-      await fetchImpl(config.endpoint, {
+      const response = await fetchImpl(config.endpoint, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           ...authHeader,
         },
-        body: JSON.stringify(body),
+        body,
+        keepalive,
       });
-    } catch {
+      if (config.debug && response && !response.ok) {
+        console.warn(
+          `@agustinduelli/telemetry-client: the telemetry service rejected a batch of ${count} events with HTTP ${response.status}`,
+        );
+      }
+    } catch (error) {
       // Telemetry delivery must never throw into the caller's control flow
       // (an observability outage must not degrade the product) — same
       // principle already fixed for the server-side pipeline in
       // `pipeline-telemetria.md` ("Resiliencia del pipeline").
+      if (config.debug) {
+        console.warn(
+          `@agustinduelli/telemetry-client: failed to send a batch of ${count} events${keepalive ? " (keepalive)" : ""}`,
+          error,
+        );
+      }
     }
+  }
+
+  async function sendBatch(events: WireEvent[], options: FlushOptions = {}): Promise<void> {
+    if (events.length === 0) return;
+    if (options.keepalive !== true) {
+      await post(serialize(events), events.length, false);
+      return;
+    }
+    // Browsers reject keepalive requests once the bodies in flight add up to
+    // 64 KB, and a rejected request would lose the whole drained queue. The
+    // batch is split into requests that fit a shared budget, metrics first
+    // (the Web Vitals this flush exists for); whatever does not fit goes as a
+    // plain request, which may not survive the page but loses nothing else.
+    const ordered = [
+      ...events.filter((event) => event.type === "metric"),
+      ...events.filter((event) => event.type !== "metric"),
+    ];
+    let budget = KEEPALIVE_BUDGET_BYTES;
+    const sends: Promise<void>[] = [];
+    const envelopeBytes = byteLength(serialize([]));
+    for (const chunk of chunkBySize(ordered, envelopeBytes, KEEPALIVE_BUDGET_BYTES)) {
+      const body = serialize(chunk);
+      const size = byteLength(body);
+      const keepalive = size <= budget;
+      if (keepalive) budget -= size;
+      sends.push(post(body, chunk.length, keepalive));
+    }
+    await Promise.all(sends);
   }
 
   const queue = new BatchQueue<WireEvent>(sendBatch, config.batch);
@@ -260,10 +359,11 @@ export function createTelemetryClient(config: TelemetryClientConfig): TelemetryC
     name: string,
     value: number,
     attributes?: Record<string, string | number>,
+    traceId?: string,
   ): void {
     queue.add({
       source: detectSource(),
-      trace_id: generateTraceId(),
+      trace_id: traceId ?? generateTraceId(),
       name,
       type: "metric",
       attributes: { value, ...(attributes ?? {}) },
@@ -294,8 +394,8 @@ export function createTelemetryClient(config: TelemetryClientConfig): TelemetryC
     });
   }
 
-  async function flush(): Promise<void> {
-    await queue.flush();
+  async function flush(options?: FlushOptions): Promise<void> {
+    await queue.flush(options);
   }
 
   return { startSpan, withSpan, recordMetric, recordEvent, flush };

@@ -1,5 +1,6 @@
 import { createContext, createElement, useContext, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { createPageLoadTracker, type PageLoadTracker, type Span, type TelemetryClient } from "../core/index.js";
+import { startWebVitals, type WebVitalsOptions } from "../web-vitals/index.js";
 
 const TelemetryContext = createContext<TelemetryClient | null>(null);
 
@@ -55,6 +56,19 @@ export function usePageLoad(name: string): PageLoadTracker {
   }
   return trackerRef.current;
 }
+
+/**
+ * Reports LCP, INP and CLS of the current page load through the provided
+ * client (see `startWebVitals`). Mount once, in the root layout, inside the
+ * `TelemetryProvider`. `options` is read on the first mount only.
+ */
+export function useWebVitals(options?: WebVitalsOptions): void {
+  const client = useTelemetryClient();
+  const optionsRef = useRef(options);
+  useEffect(() => startWebVitals(client, optionsRef.current), [client]);
+}
+
+export type { WebVitalsOptions } from "../web-vitals/index.js";
 
 export interface InstrumentedQueryOptions {
   /** Makes this query's span a child of the page-load root instead of a trace of its own. */
