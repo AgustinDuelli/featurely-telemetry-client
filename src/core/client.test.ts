@@ -281,3 +281,47 @@ describe("createTelemetryClient", () => {
     await expect(client.flush()).resolves.toBeUndefined();
   });
 });
+
+describe("delivery options", () => {
+  it("sends with keepalive only when the flush asks for it", async () => {
+    const { fetchImpl, calls } = makeMockFetch();
+    const client = createTelemetryClient({
+      endpoint: "https://telemetry.example.com/v1/traces",
+      apiKey: "k",
+      serviceName: "featurely-web",
+      environment: "production",
+      batch: { maxSize: 100, flushIntervalMs: 60_000 },
+      fetchImpl,
+    });
+    client.recordMetric("web_vitals.lcp", 1200, { route: "/" }, "4bf92f3577b34da6a3ce929d0e0e4736");
+    await client.flush();
+    client.recordMetric("web_vitals.cls", 0.01);
+    await client.flush({ keepalive: true });
+
+    expect(calls[0]!.init.keepalive).toBe(false);
+    expect(calls[1]!.init.keepalive).toBe(true);
+    const first = JSON.parse(calls[0]!.init.body as string) as WireEventBatch;
+    expect(first.events[0]!.trace_id).toBe("4bf92f3577b34da6a3ce929d0e0e4736");
+  });
+
+  it("warns on a non-2xx response only in debug mode", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const rejecting = vi.fn(async () => new Response(null, { status: 401 })) as unknown as typeof fetch;
+    for (const debug of [false, true]) {
+      const client = createTelemetryClient({
+        endpoint: "https://telemetry.example.com/v1/traces",
+        apiKey: "wrong",
+        serviceName: "featurely-web",
+        environment: "production",
+        batch: { maxSize: 100, flushIntervalMs: 60_000 },
+        fetchImpl: rejecting,
+        debug,
+      });
+      client.recordMetric("m", 1);
+      await client.flush();
+    }
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]![0]).toMatch(/HTTP 401/);
+    warn.mockRestore();
+  });
+});

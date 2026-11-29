@@ -1,4 +1,4 @@
-import { BatchQueue, type BatchOptions } from "./batching.js";
+import { BatchQueue, type BatchOptions, type FlushOptions } from "./batching.js";
 import { generateSpanId, generateTraceId } from "./trace-id.js";
 
 /** Configuration for `createTelemetryClient`. See `modelo-datos.md` Parte 3. */
@@ -32,6 +32,13 @@ export interface TelemetryClientConfig {
    * Exposed mainly for testing (mock fetch, no real network calls).
    */
   fetchImpl?: typeof fetch;
+  /**
+   * Logs a warning with `console.warn` when the service answers a batch
+   * with a non-2xx status (a wrong API key or auth scheme, an invalid
+   * event). Off by default: delivery failures never reach the caller, so
+   * without this a misconfiguration is invisible on both sides.
+   */
+  debug?: boolean;
 }
 
 export type SpanStatus = "OK" | "ERROR";
@@ -58,7 +65,16 @@ export interface TelemetryClient {
     options?: { parentSpanId?: string; traceId?: string; spanId?: string; startedAt?: number },
   ): Span;
   withSpan<T>(name: string, fn: (span: Span) => T): T;
-  recordMetric(name: string, value: number, attributes?: Record<string, string | number>): void;
+  /**
+   * `traceId`, when given, links the measurement to an existing trace
+   * (e.g. a Web Vital to the page-load trace of the same page).
+   */
+  recordMetric(
+    name: string,
+    value: number,
+    attributes?: Record<string, string | number>,
+    traceId?: string,
+  ): void;
   /**
    * `tenantId` is required for `type === "business_event"` (maps directly to
    * the `tenant_id` column of `analytics_events`, a top-level field, not
@@ -76,7 +92,11 @@ export interface TelemetryClient {
     tenantId?: string,
     traceId?: string,
   ): Promise<void>;
-  flush(): Promise<void>;
+  /**
+   * Sends everything queued now. Pass `{ keepalive: true }` when the page
+   * is being hidden or unloaded, so the request is not cancelled with it.
+   */
+  flush(options?: FlushOptions): Promise<void>;
 }
 
 /** Wire-format event, matching the unified event schema from `pipeline-telemetria.md`. */
@@ -184,7 +204,7 @@ export function createTelemetryClient(config: TelemetryClientConfig): TelemetryC
     );
   }
 
-  async function sendBatch(events: WireEvent[]): Promise<void> {
+  async function sendBatch(events: WireEvent[], options: FlushOptions = {}): Promise<void> {
     if (events.length === 0) return;
     const body: WireEventBatch = {
       source: detectSource(),
@@ -198,14 +218,20 @@ export function createTelemetryClient(config: TelemetryClientConfig): TelemetryC
         ? { authorization: `Bearer ${config.apiKey}` }
         : { "x-api-key": config.apiKey };
     try {
-      await fetchImpl(config.endpoint, {
+      const response = await fetchImpl(config.endpoint, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           ...authHeader,
         },
         body: JSON.stringify(body),
+        keepalive: options.keepalive === true,
       });
+      if (config.debug && response && !response.ok) {
+        console.warn(
+          `@agustinduelli/telemetry-client: the telemetry service rejected a batch of ${events.length} events with HTTP ${response.status}`,
+        );
+      }
     } catch {
       // Telemetry delivery must never throw into the caller's control flow
       // (an observability outage must not degrade the product) — same
@@ -260,10 +286,11 @@ export function createTelemetryClient(config: TelemetryClientConfig): TelemetryC
     name: string,
     value: number,
     attributes?: Record<string, string | number>,
+    traceId?: string,
   ): void {
     queue.add({
       source: detectSource(),
-      trace_id: generateTraceId(),
+      trace_id: traceId ?? generateTraceId(),
       name,
       type: "metric",
       attributes: { value, ...(attributes ?? {}) },
@@ -294,8 +321,8 @@ export function createTelemetryClient(config: TelemetryClientConfig): TelemetryC
     });
   }
 
-  async function flush(): Promise<void> {
-    await queue.flush();
+  async function flush(options?: FlushOptions): Promise<void> {
+    await queue.flush(options);
   }
 
   return { startSpan, withSpan, recordMetric, recordEvent, flush };

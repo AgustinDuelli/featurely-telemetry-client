@@ -16,7 +16,7 @@ describe("BatchQueue", () => {
     await Promise.resolve();
 
     expect(onFlush).toHaveBeenCalledTimes(1);
-    expect(onFlush).toHaveBeenCalledWith([1, 2, 3]);
+    expect(onFlush).toHaveBeenCalledWith([1, 2, 3], {});
     expect(queue.size).toBe(0);
 
     await queue.dispose();
@@ -34,7 +34,7 @@ describe("BatchQueue", () => {
       await vi.advanceTimersByTimeAsync(5000);
 
       expect(onFlush).toHaveBeenCalledTimes(1);
-      expect(onFlush).toHaveBeenCalledWith([1]);
+      expect(onFlush).toHaveBeenCalledWith([1], {});
 
       await queue.dispose();
     } finally {
@@ -60,7 +60,7 @@ describe("BatchQueue", () => {
     queue.add("b");
     await queue.flush();
 
-    expect(onFlush).toHaveBeenCalledWith(["a", "b"]);
+    expect(onFlush).toHaveBeenCalledWith(["a", "b"], {});
     expect(queue.size).toBe(0);
 
     await queue.dispose();

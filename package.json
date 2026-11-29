@@ -1,6 +1,6 @@
 {
   "name": "@agustinduelli/telemetry-client",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": false,
   "description": "Vendor-agnostic telemetry client for Featurely: framework-free core (spans, metrics, business events) plus optional React and Convex adapters.",
   "license": "UNLICENSED",
@@ -32,6 +32,11 @@
       "types": "./dist/convex/index.d.ts",
       "import": "./dist/convex/index.js",
       "require": "./dist/convex/index.cjs"
+    },
+    "./web-vitals": {
+      "types": "./dist/web-vitals/index.d.ts",
+      "import": "./dist/web-vitals/index.js",
+      "require": "./dist/web-vitals/index.cjs"
     }
   },
   "main": "./dist/core/index.cjs",
@@ -52,6 +57,9 @@
     "react": { "optional": true },
     "react-dom": { "optional": true },
     "convex": { "optional": true }
+  },
+  "dependencies": {
+    "web-vitals": "^6.2.3"
   },
   "devDependencies": {
     "@types/react": "^19.2.14",
